@@ -25,11 +25,12 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import select
 import signal
 import sys
 
 from control import JAW_ACCEL_IMPULSE, JAW_GYRO_IMPULSE, JAW_STILL_DEG, JawClench
-from stream import MotionStream, Sample
+from stream import Sample, open_stream
 
 DEFAULT_NOD_DEG = 10.0
 DEFAULT_CALIBRATE_S = 1.5
@@ -118,19 +119,22 @@ def post_key(code: int) -> None:
 
 
 def act(direction: int, keys: bool, reverse: bool) -> None:
-    step = SCROLL_LINES if reverse else -SCROLL_LINES
+    if reverse:
+        direction = -direction
     if keys:
         post_key(125 if direction > 0 else 126)  # down / up arrow
     else:
-        post_scroll(step * direction)
+        post_scroll(-SCROLL_LINES * direction)
 
 
 def read_stream(host: str, port: int):
-    stream = MotionStream(host, port)
-    while True:
-        sample = stream.read()
-        if sample is not None:
-            yield sample
+    with open_stream(host, port) as stream:
+        while True:
+            ready, _, _ = select.select([stream.sock], [], [], 0.2)  # sleep until a packet arrives
+            if not ready:
+                continue
+            for sample in stream.drain():
+                yield sample
 
 
 def simulate(step_s: float = 0.02, cycles: int = 3, clench: bool = True, turns: bool = True):
@@ -183,17 +187,23 @@ def simulate(step_s: float = 0.02, cycles: int = 3, clench: bool = True, turns: 
             yield from hold(0.0, 1.0)
 
 
-def gestures(source, nod: "NodDetector | None", clench: "JawClench | None"):
+def gestures(source, nod: "NodDetector | None", clench: "JawClench | None", on_ready=None):
     """Yield (direction, reason) for every gesture in a stream of samples.
 
     Detectors keep running while paused so their state stays current; only the events stop.
+    `on_ready` is called once, when the nod detector finishes calibrating.
     """
+    ready = nod is None or nod.calibrated
     for s in source:
         direction, reason = 0, ""
         clenched = clench is not None and clench.update(s)  # every sample, so its history has no holes
         if nod is not None:
             direction = nod.feed(s.pitch, s.t)
             reason = "nod"
+            if not ready and nod.calibrated:
+                ready = True
+                if on_ready is not None:
+                    on_ready()
         if not direction and clenched:
             direction, reason = 1, "clench"
         if direction and not PAUSED:
@@ -252,7 +262,7 @@ def main() -> int:
     source = simulate(clench=args.clench) if args.simulate else read_stream(args.host, args.port)
     print("calibrating: hold still" if not args.simulate else "simulating a head", flush=True)
 
-    for direction, why in gestures(source, nod, clench):
+    for direction, why in gestures(source, nod, clench, on_ready=lambda: print("ready", flush=True)):
         print(f"{'next' if direction > 0 else 'back'} ({why})", flush=True)
         if not (args.demo or args.simulate):
             act(direction, args.keys, args.reverse)
